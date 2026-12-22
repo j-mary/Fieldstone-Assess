@@ -1,26 +1,21 @@
 # Fieldstone Assess
 
-An Android-first Flutter tablet proof of concept for delivering, completing, and reliably submitting assessments in low-connectivity environments.
+Android-first Flutter tablet app for running timed assessments in low-connectivity environments, persisting attempts locally in SQLite, and syncing submissions through an idempotent background queue.
 
-The demo is intentionally self-contained: it seeds local users and assessments, authenticates against locally hashed PINs, persists exam work in SQLite, and submits results through a durable, idempotent queue. A mock API stands in for the future .NET service.
+The app runs standalone with seeded local users, SHA-256 PIN verification, local SQLite storage, and a mock submission API that can be swapped for an HTTP backend without changing the UI.
 
-## What is included
+## Features
 
-- Tablet-optimized Material 3 interface with a permanent navigation rail
-- PIN authentication with student, teacher, and admin roles
-- Role-aware navigation and dashboard copy
-- Locally seeded assessments available without a connection
-- Timed exam attempts with answer autosave and safe draft exit
-- Deterministic scoring with support for deductions
-- Transactional submission creation in SQLite
-- Durable sync queue with per-item status, errors, and retry timestamps
-- Wi-Fi-only Android WorkManager jobs
-- Exponential application retry policy capped at six hours
-- Idempotency keys that make repeated backend submissions safe
-- Manual sync and queue observability for demonstrations
-- Unit and widget coverage for scoring, retries, and the sign-in layout
+- Tablet Material 3 layout with a persistent navigation rail and role-aware views (student, teacher, admin)
+- Offline PIN sign-in backed by locally hashed PINs
+- Locally cached assessments with timed attempts, per-answer autosave, and draft recovery
+- Local deterministic scoring with bounded deductions
+- Transactional attempt finalization and sync-queue writes in SQLite
+- Unique per-attempt idempotency keys (`attempt-<attemptId>`)
+- Unmetered (Wi-Fi) background sync via Android WorkManager, with exponential backoff capped at 6 hours
+- Manual sync trigger and queue status view for troubleshooting
 
-## Demo accounts
+## Seeded accounts
 
 | Role | Name | PIN |
 | --- | --- | --- |
@@ -28,125 +23,94 @@ The demo is intentionally self-contained: it seeds local users and assessments, 
 | Teacher | Daniel Brooks | `2468` |
 | Admin | Amina Yusuf | `0000` |
 
-The student flow can start and submit assessments. Teacher and admin accounts show the role-aware operational view.
+Student accounts can start and submit exams. Teacher and admin accounts open the read-only assessment and sync views.
 
-## Architecture
-
-The project uses a pragmatic clean separation without a dependency-injection framework:
+## Project structure
 
 ```text
 lib/
 ├── core/
-│   ├── app_theme.dart           # Shared tablet visual system
-│   └── background_sync.dart     # WorkManager registration and isolate entry point
+│   ├── app_theme.dart          # Tablet theme and typography
+│   └── background_sync.dart    # WorkManager setup and background isolate callback
 ├── data/
-│   ├── app_database.dart        # Schema, migrations, and demo seed data
+│   ├── app_database.dart       # SQLite schema and local seed data
 │   ├── assessment_repository.dart
 │   ├── mock_assessment_api.dart
 │   └── sync_service.dart
 ├── domain/
-│   ├── assessment_scorer.dart   # Pure scoring business logic
+│   ├── assessment_scorer.dart  # Scoring rules and deduction clamping
 │   ├── models.dart
-│   └── retry_policy.dart        # Pure exponential backoff policy
+│   └── retry_policy.dart       # Exponential backoff calculation
 ├── presentation/
-│   ├── app_controller.dart      # UI state and use-case coordination
+│   ├── app_controller.dart     # State and use-case coordination
 │   ├── screens/
 │   └── widgets/
 └── main.dart
 ```
 
-The presentation layer never performs SQL directly. `AppController` coordinates repository operations and exposes immutable snapshots to widgets. Pure business rules live in `domain`, making them fast to test without Flutter bindings or a database.
+Widgets talk to `AppController` rather than SQLite directly. Scoring and retry math live in `lib/domain/` with no Flutter or database dependencies.
 
-## Offline submission lifecycle
+## Offline submission flow
 
-1. Starting an exam creates a local `attempts` row.
-2. Selecting an answer updates `answers_json`; leaving the exam also saves a draft.
-3. Submission scoring runs locally so feedback does not depend on a network.
-4. A SQLite transaction marks the attempt as queued and inserts its full payload into `sync_queue`.
-5. The queue assigns `attempt-<attemptId>` as a unique idempotency key.
-6. A one-off WorkManager task is requested and the periodic safety-net task runs every 15 minutes. Both require an unmetered network on Android, which normally means Wi-Fi.
-7. The sync service submits eligible rows. Success updates both queue and attempt atomically.
-8. Failure records the error and next eligible retry time using exponential backoff. Returning failure from the background worker also activates WorkManager's native exponential retry behavior.
+1. Starting an exam writes an `attempts` row in SQLite.
+2. Each answer selection updates `answers_json`; leaving early preserves the draft.
+3. On submit, scoring runs locally so the student gets immediate feedback offline.
+4. A single SQLite transaction marks the attempt as queued and inserts the payload into `sync_queue` with `idempotency_key = attempt-<attemptId>`.
+5. The app schedules a one-off WorkManager task alongside a 15-minute periodic fallback task, both constrained to `NetworkType.unmetered`.
+6. `SyncService` posts eligible rows. On success, both `sync_queue` and `attempts` update in one transaction.
+7. On failure, the error and next retry timestamp are saved with exponential backoff (capped at 6 hours). Returning failure from the worker also lets WorkManager apply native backoff.
 
-The unique constraint on both `attempt_id` and `idempotency_key` prevents duplicate queue work. The mock API also accepts repeated calls with the same key as successful. A production API must persist idempotency keys server-side and return the original success response for duplicates.
+Unique constraints on `attempt_id` and `idempotency_key` prevent duplicate queue rows. `MockAssessmentApi` treats repeated keys as already accepted; a production API should persist `Idempotency-Key` server-side and return the original response on retries.
 
-## Local database
+## Local schema
 
-SQLite tables:
+- `users`: role and SHA-256 PIN digest (raw PINs are never persisted)
+- `assessments`: title, subject, duration, and offline status
+- `questions`: prompt, options, correct index, and point value
+- `attempts`: saved answers, timestamps, score, and sync status
+- `sync_queue`: serialized payload, idempotency key, retry count, last error, and next retry time
 
-- `users`: role and SHA-256 PIN digest; raw PINs are never stored
-- `assessments`: title, subject, timing, and availability
-- `questions`: options, correct answer, and point value
-- `attempts`: answers, timing, score, and submission state
-- `sync_queue`: payload, unique delivery key, retries, errors, and scheduling metadata
+Schema creation and initial seeding live in `lib/data/app_database.dart`. Bump the database version and add an `onUpgrade` migration when changing tables.
 
-Schema creation and seed data live in `AppDatabase`. For production evolution, increment the database version and add an `onUpgrade` migration for every schema change.
+## Running locally
 
-## Running the project
+Requirements:
 
-Prerequisites:
-
-- Flutter stable with Dart 3.11 or newer
-- Android Studio / Android SDK
-- An Android tablet or tablet emulator (landscape around 1280×800 is ideal)
+- Flutter stable (Dart 3.11+)
+- Android SDK / tablet emulator (1280x800 landscape recommended)
 
 ```bash
 flutter pub get
 flutter run
 ```
 
-Choose an Android device when prompted. The UI is designed for tablet widths; the PIN screen also adapts to narrower development windows.
-
-### Quality checks
+### Checks and build
 
 ```bash
 dart format --output=none --set-exit-if-changed lib test
 flutter analyze
 flutter test
-```
-
-### Build an Android APK
-
-```bash
 flutter build apk --debug
 ```
 
-## Mock API
+## Replacing the mock API
 
-`MockAssessmentApi` validates a payload and remembers accepted idempotency keys for the process lifetime. Replace it with an HTTP implementation that:
+`MockAssessmentApi` validates the payload structure and tracks accepted idempotency keys in memory. To wire up a real backend, replace it behind `SyncService` with an HTTP client that:
 
-- sends the queue's `idempotency_key` in an `Idempotency-Key` header;
-- uses authenticated TLS requests;
-- distinguishes retryable responses (`408`, `429`, and `5xx`) from permanent validation failures;
-- applies request and response timeouts;
-- redacts student data from logs;
-- returns a stable backend submission ID for audit;
-- treats an already-processed idempotency key as success.
+- sends `idempotency_key` via an `Idempotency-Key` header
+- authenticates over TLS with explicit request/response timeouts
+- retries `408`, `429`, and `5xx` responses while surfacing permanent `4xx` validation errors
+- treats duplicate idempotency keys as success and returns the server submission ID
+- avoids logging student response payloads
 
-The `SyncService` boundary is already isolated, so this replacement does not require UI changes.
+## Android background sync notes
 
-## Android background behavior
+`lib/core/background_sync.dart` registers a top-level `@pragma('vm:entry-point')` callback for WorkManager's background isolate and initializes Flutter bindings before opening SQLite.
 
-`background_sync.dart` contains a top-level, VM-entry-point callback for WorkManager's background isolate. Flutter bindings are initialized in that isolate before SQLite and API work starts.
-
-Android may delay background work because of Doze mode, battery policy, or manufacturer restrictions. WorkManager guarantees eventual eligible execution rather than an exact time. Manual **Sync now** is included for operator visibility, but reliable delivery does not depend on the app remaining open.
-
-The prototype deliberately uses `NetworkType.unmetered`. If the client specifically requires Wi-Fi transport rather than any unmetered connection, add a runtime transport check before upload and leave the row pending when Wi-Fi is absent.
-
-## Error handling decisions
-
-- Authentication failures keep the user on the PIN screen with actionable feedback.
-- Draft changes are persisted after every answer selection.
-- Attempt finalization and queue insertion share one transaction.
-- Queue errors stay visible and retain the payload.
-- Retry timing is persisted, so terminating the app does not reset it.
-- UI sync state is cleared in a `finally` block.
-- Scoring clamps deductions to prevent negative or above-maximum scores.
+Android Doze mode and OEM battery policies can defer background execution; WorkManager guarantees eventual delivery once constraints are met rather than an exact schedule. If uploads must strictly require Wi-Fi (excluding unmetered cellular), add a transport check in `SyncService` before uploading.
 
 ## Tests
 
-- `assessment_scorer_test.dart` verifies correct scoring and deduction bounds.
-- `retry_policy_test.dart` verifies exponential growth and the maximum delay.
-- `login_screen_test.dart` verifies the wide tablet sign-in experience and demo access affordance.
-
-The database and WorkManager plugins are intentionally behind repositories/services, allowing to swap platform implementations without rewriting widgets.
+- `test/domain/assessment_scorer_test.dart`: scoring totals and deduction bounds
+- `test/domain/retry_policy_test.dart`: exponential backoff steps and 6-hour cap
+- `test/presentation/login_screen_test.dart`: tablet PIN sign-in layout and seeded account hint

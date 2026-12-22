@@ -35,7 +35,7 @@ class DashboardScreen extends StatelessWidget {
           PageHeading(
             title: 'Good day, ${user.name.split(' ').first}',
             subtitle: user.role == UserRole.student
-                ? 'You are ready to keep learning — online or off.'
+                ? 'Ready for your next assessment, online or offline.'
                 : 'Here is what is happening across this tablet.',
             trailing: const StatusPill(
               label: 'Offline ready',
